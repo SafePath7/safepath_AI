@@ -92,6 +92,7 @@ RISK_THRESHOLD: float = float(_str("AI_RISK_THRESHOLD", "0.5"))
 COMBINE_MIN: float = float(_str("AI_COMBINE_MIN", "0.25"))
 # 위험 이벤트를 만든 뒤 이 시간(초) 안에 같은 세션에서 다시 위험이 나오면 같은 이벤트로 묶는다 (FD-019, TBD-6 확인 대기 시간).
 EVENT_GROUP_SEC: float = float(_str("AI_EVENT_GROUP_SEC", "30"))
+SAFETY_STATUS: bool = _bool("AI_SAFETY_STATUS", True)  # 의심 시작 때 귀가 세션 안전 상태를 RISK_SUSPECTED로
 # 위험 이벤트를 만들 때 함께 올리는 직전 소리 길이(초). 평소에는 세션마다 이만큼만 메모리에 들고 있다.
 EVENT_PREROLL_SEC: float = float(_str("AI_EVENT_PREROLL_SEC", "10"))
 
