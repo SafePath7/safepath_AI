@@ -9,6 +9,8 @@
 의심 시작 (/api/ai/analyze 결과가 위험):
     1) createEvent로 위험 이벤트를 만든다(백엔드에서 PENDING). 만든 id를 폰에 돌려준다 → 폰이 워치 확인 질문.
     2) 직전 소리 + 지금 창을 첫 음성 조각으로, 분석 결과·위치·움직임을 sensor JSON으로 올린다(uploadEventMedia).
+    3) 귀가 세션 안전 상태를 RISK_SUSPECTED로 바꾼다(updateSessionSafetyStatus, AI_SAFETY_STATUS=1일 때).
+       보호자 화면의 위치 메시지에 '위험 의심'으로 보인다. 확인(EMERGENCY)·해제(SAFE)는 AI가 모르므로 보내지 않는다.
 
 의심 단계 (생성 후 EVENT_GROUP_SEC, 기본 30초 = 사용자 확인 대기):
     - 위험 여부와 상관없이 이어 붙인 소리를 약 3초 쌓일 때마다 다음 조각으로, 그때의 sensor JSON과 함께 올린다.
@@ -215,6 +217,8 @@ class EventReporter:
                 status = "created"
                 log.info("위험 이벤트 생성 session=%s event=%s type=%s risk=%.2f",
                          session_id, event_id, result["risk_type"], result["risk_score"])
+                if config.SAFETY_STATUS:
+                    jobs.append((self._safety_status, (token, session_id, "RISK_SUSPECTED")))
                 jobs += self._open(sess, event_id, token, now, decoded, meta, clip, result, motion, location)
         self._run(sess, jobs)
         return (event_id if danger else None), status
@@ -326,10 +330,19 @@ class EventReporter:
 
     def _run(self, sess: _Session, jobs: list) -> None:
         for job in jobs:
+            fn, args = job if callable(job[0]) else (self._upload, job)
             try:
-                sess.uploader.submit(self._upload, *job)
+                sess.uploader.submit(fn, *args)
             except RuntimeError:  # 세션 정리 직후 (드묾): 따로 보낸다
-                threading.Thread(target=self._upload, args=job, daemon=True).start()
+                threading.Thread(target=fn, args=args, daemon=True).start()
+
+    @staticmethod
+    def _safety_status(token: str, session_id: str, status: str) -> None:
+        try:
+            backend.update_safety_status(token, session_id, status)
+            log.info("귀가 세션 안전 상태 session=%s → %s", session_id, status)
+        except backend.BackendError as exc:  # 세션이 없거나(귀가 중 아님) 끝난 경우 등. 이벤트·업로드는 그대로
+            log.warning("귀가 세션 안전 상태(%s) 변경 실패 session=%s: %s", status, session_id, exc)
 
     @staticmethod
     def _upload(token: str, event_id: int, uploads: list) -> None:

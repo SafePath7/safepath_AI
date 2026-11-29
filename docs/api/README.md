@@ -7,6 +7,7 @@
 | 실시간 위험도 분석 | analyzeRisk | POST | `/api/ai/analyze` | AI 서버 | 폰 |
 | 위험 이벤트 생성 | createEvent | POST | `/api/risk-events` | 백엔드 (기존) | AI 서버 |
 | 위험 데이터 전송 | uploadEventMedia | POST | `/api/risk-events/{eventId}/medias` | 백엔드 (기존) | AI 서버 |
+| 귀가 세션 안전 상태 변경 | updateSessionSafetyStatus | PATCH | `/api/internal/sessions/{sessionId}/safety-status` | 백엔드 (기존) | AI 서버 |
 | 음성 프로필 분석 | extractVoiceProfile | POST | `/api/ai/voice-profiles` | AI 서버 | 폰 |
 | 음성 프로필 저장 | registerVoiceProfile (재등록: updateVoiceProfile) | POST (PUT) | `/api/voice-profiles` (`/api/voice-profiles/me`) | 백엔드 (기존) | AI 서버 |
 | 화자 검증용 음성 정보 조회 | getVoiceProfileFeatures | GET | `/api/voice-profiles/me/features` | 백엔드 (신규 요청) | AI 서버 |
@@ -22,7 +23,8 @@
   → AI POST /api/ai/analyze ──────────────→ 폰: risk_score·risk_type·event_id
         │ 위험이면                                  │ event_id가 있으면 워치 확인 질문 (FD-019)
         ├ createEvent (PENDING)                     └ 응답 → 백엔드 PATCH /api/risk-events/{eventId}/status
-        └ uploadEventMedia: 3초 음성(audio) + 위치·움직임·분석 결과(sensor)
+        ├ uploadEventMedia: 3초 음성(audio) + 위치·움직임·분석 결과(sensor)
+        └ updateSessionSafetyStatus: RISK_SUSPECTED (보호자 화면에 '위험 의심')
 
 폰 (등록 녹음) → AI POST /api/ai/voice-profiles → 백엔드 registerVoiceProfile (원본 녹음 포함)
 AI (귀가 세션 첫 요청 때) → 백엔드 getVoiceProfileFeatures → 화자 검증에 사용
@@ -308,7 +310,19 @@ WAV 머리말 없이 PCM 바이트만 보낼 때 씁니다. 응답은 `/api/ai/a
 
 업로드가 실패해도 이벤트는 이미 만들어졌으므로 기록만 하고 넘어갑니다.
 
-**3. 원본 녹음과 의심 단계 수집**
+**3. updateSessionSafetyStatus `PATCH /api/internal/sessions/{sessionId}/safety-status`** (응답 뒤 백그라운드, 의심 시작 때 한 번)
+
+```json
+{"safetyStatus": "RISK_SUSPECTED"}
+```
+
+- createEvent가 성공했을 때만, 같은 업로드 줄에서 미디어보다 먼저 보냅니다. 같은 의심 단계의 반복 감지(`grouped`)는 다시 보내지 않습니다.
+- `sessionId`는 백엔드 귀가 세션 UUID, 토큰은 세션 소유자 것이어야 합니다. 귀가 세션이 없거나 끝났으면(400/404) 기록만 하고 이벤트·업로드는 그대로 진행합니다.
+- 백엔드는 알림을 보내지 않고 WebSocket 위치 메시지의 `safetyStatus`에만 반영합니다.
+- 확정(`EMERGENCY`)과 해제(`SAFE`)는 사용자 확인 결과라 AI 서버가 알 수 없으므로 보내지 않습니다.
+- `AI_SAFETY_STATUS=0`이면 보내지 않습니다.
+
+**4. 원본 녹음과 의심 단계 수집**
 
 폰은 1초마다 "최근 3초" 창을 보내서 창끼리 2초 정도 겹칩니다. 폰은 이어 붙인 소리의 최근 3초를 그대로 잘라 보내므로 겹치는 부분은 바이트까지 같습니다. AI 서버는 겹침을 찾아 새로 붙은 소리만 이어서 **워치가 녹음한 원본과 같은 연속 녹음**을 만듭니다. 조각 길이가 들쭉날쭉하거나, 요청 순서가 바뀌거나, 요청이 한두 개 빠져도 원본과 같습니다(테스트로 확인).
 

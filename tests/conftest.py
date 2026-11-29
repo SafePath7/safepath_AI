@@ -66,6 +66,8 @@ class FakeBackend:
             return 201, {"id": self.next_event_id, "status": "PENDING"}
         if method == "POST" and path.startswith("/api/risk-events/") and path.endswith("/medias"):
             return 201, {"id": 1}
+        if method == "PATCH" and path.startswith("/api/internal/sessions/") and path.endswith("/safety-status"):
+            return 200, {"sessionId": path.split("/")[4], "safetyStatus": json.loads(self.calls[-1]["body"])["safetyStatus"]}
         return 404, None
 
     def find(self, method, path_prefix):
@@ -85,6 +87,9 @@ def fake_backend(monkeypatch):
 
         def do_PUT(self):
             fb.handle(self, "PUT")
+
+        def do_PATCH(self):
+            fb.handle(self, "PATCH")
 
         def log_message(self, *args):
             pass

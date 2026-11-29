@@ -9,12 +9,14 @@ X-Internal-Key를 붙인다(개발 중에는 안 씀, 배포 때 AI 서버 전�
     updateVoiceProfile       PUT  /api/voice-profiles/me                재등록
     createEvent              POST /api/risk-events                      위험 이벤트 생성 → id
     uploadEventMedia         POST /api/risk-events/{eventId}/medias     위험 순간 음성(audio)·분석 데이터(sensor)
+    updateSessionSafetyStatus PATCH /api/internal/sessions/{sessionId}/safety-status  귀가 세션 안전 상태
 """
 
 import json
 import logging
 import secrets
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from app import config
@@ -126,3 +128,16 @@ def upload_media(token: str, event_id: int, media_type: str, filename: str, data
     call("POST", f"/api/risk-events/{event_id}/medias", token,
          fields=[("file", filename, data, content_type), ("mediaType", None, media_type.encode(), "text/plain")],
          timeout=config.BACKEND_UPLOAD_TIMEOUT_SEC)
+
+
+# ── 귀가 세션 안전 상태 ─────────────────────────────────────────
+SAFETY_STATUSES = ("SAFE", "RISK_SUSPECTED", "EMERGENCY")
+
+
+def update_safety_status(token: str, session_id: str, status: str) -> None:
+    """updateSessionSafetyStatus. 보호자 화면의 WebSocket 위치 메시지 safetyStatus에 반영된다(알림은 안 보냄).
+    sessionId는 백엔드 귀가 세션 UUID여야 하고, 토큰은 세션 소유자 것이어야 한다(아니면 400/404)."""
+    if status not in SAFETY_STATUSES:
+        raise ValueError(f"알 수 없는 안전 상태: {status}")
+    call("PATCH", f"/api/internal/sessions/{urllib.parse.quote(session_id, safe='')}/safety-status", token,
+         json_body={"safetyStatus": status})

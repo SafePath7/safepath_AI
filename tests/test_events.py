@@ -88,6 +88,46 @@ def test_repeated_danger_in_same_session_is_grouped(monkeypatch, fake_backend):
     assert len(fake_backend.find("POST", "/api/risk-events")) - len(fake_backend.find("POST", "/api/risk-events/")) == 3
 
 
+def wait_safety(fb, n=1, timeout=3.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        calls = fb.find("PATCH", "/api/internal/sessions/")
+        if len(calls) >= n:
+            return calls
+        time.sleep(0.02)
+    raise AssertionError("안전 상태 변경이 오지 않음")
+
+
+def test_suspicion_sets_session_safety_status_once(monkeypatch, fake_backend):
+    # 의심 시작 때 한 번만 RISK_SUSPECTED (같은 의심 단계의 반복 감지는 다시 보내지 않음)
+    clock = [1000.0]
+    monkeypatch.setattr("app.events.time.monotonic", lambda: clock[0])
+    r = EventReporter()
+    r.report(danger(), META, TOKEN, None)
+    clock[0] += 1
+    r.report(danger("scream"), META, TOKEN, None)
+    (call,) = wait_safety(fake_backend)
+    time.sleep(0.2)
+    assert call["path"] == f"/api/internal/sessions/{META['session_id']}/safety-status"
+    assert call["token"] == TOKEN and json.loads(call["body"]) == {"safetyStatus": "RISK_SUSPECTED"}
+    assert len(fake_backend.find("PATCH", "/api/internal/sessions/")) == 1
+
+
+def test_safety_status_failure_does_not_block_event(fake_backend):
+    path = f"/api/internal/sessions/{META['session_id']}/safety-status"
+    fake_backend.status[("PATCH", path)] = 404  # 귀가 세션이 아님/끝남
+    assert EventReporter().report(danger(), META, TOKEN, ("voice_1.wav", b"RIFFWAV"))[1] == "created"
+    assert len(wait_uploads(fake_backend, 2)) >= 2
+
+
+def test_safety_status_can_be_turned_off(monkeypatch, fake_backend):
+    monkeypatch.setattr(config, "SAFETY_STATUS", False)
+    EventReporter().report(danger(), META, TOKEN, ("voice_1.wav", b"RIFFWAV"))
+    wait_uploads(fake_backend, 2)
+    time.sleep(0.2)
+    assert fake_backend.find("PATCH", "/") == []
+
+
 def test_create_failure_returns_failed(fake_backend):
     fake_backend.status[("POST", "/api/risk-events")] = 500
     r = EventReporter()
