@@ -158,7 +158,7 @@ val request = Request.Builder().url("$aiBaseUrl/api/ai/analyze")
 
 | 값 | 의미 | 근거 |
 |---|---|---|
-| `danger_phrase` | 위험 문구 ("살려주세요", "도와주세요", "놔줘" 등) | Whisper (FD-014) |
+| `danger_phrase` | 위험 문구 ("살려주세요", "구해주세요", "놔줘", "때리지 마" 등, 목록은 `app/detectors/phrase.py`). 흔한 말("싫어요", "안돼요", "무서워", "제발")은 혼자서는 위험이 아니고, 서로 다른 두 개가 한 창에 들리면 위험 | Whisper (FD-014) |
 | `scream` | 갑자기 큰 소리 + 비명으로 들림 | 큰 소리 + YAMNet 이름 (FD-015) |
 | `shout` | 갑자기 큰 소리 + 고함 | 〃 |
 | `glass_break` | 갑자기 큰 소리 + 유리 파손 | 〃 |

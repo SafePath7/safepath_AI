@@ -66,6 +66,70 @@ def test_everyday_uses_of_danger_words_get_lower_weight():
     assert score_danger_phrase("살려주세요 그만해")[0] == 1.0  # 여러 개면 최댓값
 
 
+@pytest.mark.parametrize("text", [
+    "누가 저 좀 구해주세요", "사람 살려", "신고해주세요 빨리", "경찰 불러주세요", "놓으세요", "이거 놓아주세요",
+    "손대지 마세요", "때리지 마세요", "그만하세요", "하지 말라고요", "제발 그만", "따라오지 마세요", "왜 따라와요",
+])
+def test_added_danger_phrases(text):
+    assert score_danger_phrase(text)[0] >= config.VOICE_THRESHOLD
+
+
+@pytest.mark.parametrize("text", [
+    # 짧은 말·흔한 말: 넣지 않았거나 보조 단어(혼자서는 위험 아님)
+    "이것 좀 도와드릴까요", "거기 놔둬", "책상 위에 놔", "살려서 다시 쓰자", "누구세요 택배입니다",
+    "제발 시험 붙었으면", "공포영화 무서워", "그거 싫어요 다른 거 주세요", "지금 안돼요 회의 중이에요",
+    "걱정하지 마 괜찮아", "만지지 마세요 전시품입니다",
+])
+def test_common_words_alone_are_not_danger(text):
+    assert score_danger_phrase(text)[0] < config.VOICE_THRESHOLD
+
+
+def test_support_words_alone_are_weak_but_two_kinds_are_danger():
+    score, matches = score_danger_phrase("그거 싫어요")
+    assert score == pytest.approx(0.4) and matches[0]["support"] is True
+    assert score_danger_phrase("싫어요 싫다고요")[0] == pytest.approx(0.4)  # 같은 뜻 반복은 하나로 센다
+    # 워치 실측(2026-11-27) Whisper 텍스트
+    assert score_danger_phrase("안녕하세요, 검은동아. 안돼요, 싫어요. 살려.")[0] == pytest.approx(0.7)
+    assert score_danger_phrase("안되요. 싫어요.")[0] == pytest.approx(0.7)
+    assert score_danger_phrase("안되요. 싫어요. 할려줘.")[0] == pytest.approx(0.9)  # 할려줘 = 살려줘 오인식
+    assert score_danger_phrase("무서워요 제발")[0] >= config.VOICE_THRESHOLD
+
+
+@pytest.mark.parametrize("heard, phrase", [
+    ("할려줘", "살려줘"),            # 워치 실측: 비슷한 자음 ㅅ→ㅎ
+    ("쌀려줘", "살려줘"),            # ㅅ→ㅆ
+    ("살해 주세요", "살려주세요"),    # 워치 실측: 자모 2개 차이지만 일상에 없는 말 (KNOWN_MISHEARD)
+    ("살료주세요", "살려주세요"),
+])
+def test_misheard_urgent_phrases_are_matched(heard, phrase):
+    score, matches = score_danger_phrase(heard)
+    assert matches[0]["phrase"] == phrase and matches[0]["exact"] is False
+    assert score == pytest.approx(0.9)
+
+
+@pytest.mark.parametrize("text", [
+    # 긴급 문구와 자모 1~2개, 또는 음절 하나만 다른 일상 문장
+    "길 좀 알려주세요", "책 좀 빌려주세요", "짐 좀 올려주세요", "여기서 내려주세요", "잘 살펴주세요",
+    "싸움 좀 말려주세요", "시간 좀 내주세요", "돈 내주세요", "카드 넣으세요", "모아주세요", "할려고 했어",
+    "알려줘", "빌려줘", "구했어요", "고해성사 해주세요", "놀아줘", "나와주세요",
+])
+def test_lookalike_everyday_phrases_are_not_danger(text):
+    assert score_danger_phrase(text)[0] < config.VOICE_THRESHOLD, score_danger_phrase(text)[1]
+
+
+@pytest.mark.parametrize("heard", ["도와주새요", "구해 주새요", "하지마새요", "살려주새요"])
+def test_same_sound_vowels_count_as_exact(heard):
+    # ㅐ/ㅔ는 발음이 같아 Whisper가 자주 바꿔 적는다 → 같은 글자로 보고 정확히 일치
+    score, matches = score_danger_phrase(heard)
+    assert score >= 0.7 and matches[0]["exact"] is True
+
+
+def test_fuzzy_matching_only_for_urgent_phrases():
+    # 일상 표현("그만해" 등)은 정확히 일치할 때만
+    assert score_danger_phrase("꾸만해")[0] == 0.0
+    assert score_danger_phrase("넣으세요")[0] == 0.0  # 놓으세요와 모음 1개 차이
+
+
 def test_matches_sorted_by_score():
     _, matches = score_danger_phrase("그만해 도와주세요")
     assert [m["phrase"] for m in matches] == ["도와주세요", "그만해"]
@@ -77,6 +141,8 @@ def test_jamo_helpers():
     assert match_phrase("나주세요", "놔주세요") == (1, "나주세요")
     assert match_phrase("봐주세요", "놔주세요") is None
     assert match_phrase("보여주세요", "도와주세요") is None
+    assert match_phrase("할려줘", "살려줘") == (1, "할려줘")
+    assert match_phrase("알려줘", "살려줘") is None  # ㅅ/ㅇ은 비슷한 자음이 아님
 
 
 # ── 처리 흐름: 무음 생략·인식 실패 ──────────────────────────────
