@@ -58,6 +58,7 @@ rollback() {
 trap 'rollback; rm -rf "$tmp"' ERR
 docker run -d --name safepath-ai --restart unless-stopped \
   -p 127.0.0.1:8000:8000 \
+  -p 172.31.28.190:8000:8000 \
   -e AI_LOAD_MODELS=1 -e AI_MODEL_CACHE_DIR=/cache/models \
   -e HF_HOME=/cache/huggingface -v safepath-model-cache:/cache "${extra_args[@]}" "$image" >/dev/null
 for attempt in $(seq 1 120); do
