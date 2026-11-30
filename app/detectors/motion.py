@@ -18,7 +18,12 @@
         가속도 흔들림(표준편차)은 뛰기 1.1~1.8g, 휘두르기 1.0~1.6g로 겹쳐 못 쓴다
         → 가속도 크기 중앙값(뛰기 2.1g, 휘두르기 3.8g, 털기 4.3g)과 평균 회전 속도(뛰기 최대 5.7, 휘두르기 7.3~8.9,
           털기 17~22rad/s)를 함께 본다. 걷기·계단은 중앙값 1.0g, 회전 2rad/s 안팎.
-    넘어지기 녹음과 여러 사람의 뛰기(전력 질주)가 오면 다시 맞춘다(docs/models).
+    - 워치 실측 넘어지기(2026-11-23 녹음, 2파일 4번): 충격 최댓값 4.1~8.1g(8g에서 잘림), 3초 창 기준 사건마다 0.68~1.0으로
+        모두 위험. 일상 동작 최댓값은 계단 0.38(약 2.6g) → IMPACT_G 3g는 둘 사이라 그대로 둔다.
+        자유낙하(0.6g 미만 0.15초)가 보인 건 4번 중 1번뿐(20Hz 손목은 짧은 자유낙하를 놓친다)이고,
+        충격 뒤 1초 흔들림도 0.15~0.58g라 '정지' 조건은 약하다 → 낙상은 대부분 motion_impact로 잡힌다.
+        자유낙하가 보이면(fall ≥ 0.5) 충격 점수가 더 커도 유형은 fall로 적는다.
+    여러 사람의 넘어지기·뛰기(전력 질주)가 오면 다시 맞춘다(docs/models).
 
 점수는 각 유형의 기준을 딱 넘을 때 0.5가 되도록 맞춘다(app/risk.py와 같은 눈금).
 """
@@ -164,6 +169,8 @@ def analyze_motion(motion: dict | None) -> dict:
     scores = {"fall": fall, "motion_impact": score_impact(t, acc), "struggle": score_struggle(t, acc, gyro)}
     kind = max(scores, key=scores.get)
     score = float(scores[kind])
+    if kind == "motion_impact" and scores["fall"] >= 0.5:
+        kind = "fall"  # 자유낙하 + 충격이 보이면 낙상. 점수는 둘 중 큰 값
     return {
         "status": "ok",
         "score": score,

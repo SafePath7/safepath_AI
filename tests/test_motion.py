@@ -49,6 +49,26 @@ def test_hard_hit_without_fall_is_impact():
     assert r["type"] == "motion_impact" and 0.5 < r["score"] < 0.7
 
 
+# 워치 실측 넘어지기(2026-11-23)의 가속도 크기(g) 그대로. 충격 뒤에도 몸이 흔들려 '정지'가 깔끔하지 않다
+REAL_FALL_WITH_FREE_FALL = [0.81, 0.81, 0.61, 0.33, 0.39, 0.21, 2.42, 2.22, 4.06, 2.57, 2.33, 2.30, 0.22, 0.95, 0.79,
+                            0.84, 0.78, 0.73, 0.81, 0.55, 0.89, 2.90, 2.15, 0.26, 0.53, 0.67, 0.91, 1.44, 1.33, 0.80]
+REAL_FALL_NO_FREE_FALL = [0.90, 0.89, 0.87, 0.80, 1.26, 1.70, 1.53, 1.24, 1.22, 3.58, 5.29, 3.07, 2.32, 2.35, 2.48,
+                          0.68, 0.90, 0.71, 2.16, 1.16, 1.16, 1.14, 1.02, 1.11, 1.24, 1.00, 1.02, 0.86, 1.02, 0.63]
+
+
+def test_real_fall_with_short_free_fall_is_labeled_fall():
+    # 충격 점수가 낙상 점수보다 커도, 자유낙하가 보였으면 유형은 낙상
+    r = analyze_motion(make(still(1) + REAL_FALL_WITH_FREE_FALL + still(0.5)))
+    assert r["is_danger"] and r["type"] == "fall" and r["scores"]["motion_impact"] > r["scores"]["fall"] >= 0.5
+    assert r["score"] == r["scores"]["motion_impact"]
+
+
+def test_real_fall_without_free_fall_is_still_danger():
+    # 20Hz 손목은 자유낙하를 자주 놓친다 → 충격으로 위험
+    r = analyze_motion(make(still(1) + REAL_FALL_NO_FREE_FALL + still(0.5)))
+    assert r["is_danger"] and r["type"] == "motion_impact" and r["score"] >= 0.8
+
+
 def test_big_peak_during_busy_motion_is_not_impact():
     # 계속 큰 움직임(나머지 중앙값 2g) 속의 최댓값은 충격으로 세지 않는다
     r = analyze_motion(make([2.0, 2.4, 1.6] * 10 + [5.0] + [2.0, 2.4, 1.6] * 10))
