@@ -37,8 +37,13 @@ AI (귀가 세션 첫 요청 때) → 백엔드 getVoiceProfileFeatures → 화�
 
 ## 공통
 
-- 기본 주소: `http://<AI 서버 IP>:8000`. 지금은 폰과 AI 서버가 같은 네트워크에 있어야 합니다(외부 HTTPS 주소는 AWS 배포 때 결정).
-- **인증**: 폰은 백엔드를 부를 때와 똑같이 `Authorization: Bearer <Firebase ID 토큰>`을 붙입니다. AI 서버는 토큰을 직접 검사하지 않고, 백엔드를 부를 때 **그 헤더를 그대로 넘깁니다**. 백엔드는 앱 요청과 똑같이 Firebase 토큰만 확인하면 됩니다. AI 서버 전용 키(`X-Internal-Key`)는 개발 중에는 쓰지 않습니다(배포 때 필요하면 `AI_BACKEND_KEY`를 설정하면 헤더가 붙습니다). 사용자는 백엔드가 토큰으로 정하므로 요청에 `userId`를 넣지 않습니다.
+- 기본 주소: 배포는 Caddy HTTPS 주소의 `/api/ai/**`(Caddy가 AI 서버로 바로 전달), 로컬 개발은 `http://<AI 서버 IP>:8000`.
+- 외부 공개 범위: 앱이 부르는 `/api/ai/analyze`·`/api/ai/voice-profiles`와 `/health`만 엽니다. `/api/ai/route-status`(백엔드가 내부망 `http://ai:8000`으로 호출)와 `/api/ai/analyze/pcm`(개발용)은 프록시에서 외부 접근을 막습니다. `AI_PCM_ENABLED=0`이면 AI 서버에서도 `/api/ai/analyze/pcm`이 404입니다.
+- **인증**: 폰은 백엔드를 부를 때와 똑같이 `Authorization: Bearer <Firebase ID 토큰>`을 붙입니다.
+  - 배포 서버(`AI_FIREBASE_PROJECT_ID` 설정)는 앱이 부르는 `/api/ai/analyze`·`/api/ai/analyze/pcm`·`/api/ai/voice-profiles`에서 **모델 분석 전에 토큰을 확인**합니다(Google 공개 인증서로 서명, `aud`·`iss`=프로젝트, `exp`·`iat` 확인). 서비스 계정 키는 필요 없습니다. 토큰 폐기(revoke)는 확인하지 않습니다.
+  - 실패하면 401 `{"detail": {"code": "...", "message": "..."}}`: `no_token`(없음), `expired_token`(만료 → 앱이 토큰을 새로 받아 다시 보냄), `invalid_token`(위조·다른 프로젝트·형식 오류). Google 인증서를 받지 못하면 503 `auth_unavailable`.
+  - 로컬 개발 서버는 `AI_FIREBASE_PROJECT_ID`를 비워 두면 확인하지 않습니다. 외부에 공개하는 서버는 반드시 설정합니다.
+  - 확인한 토큰은 백엔드를 부를 때 **그 헤더 그대로 넘깁니다**. 백엔드는 앱 요청과 똑같이 Firebase 토큰만 확인하면 됩니다. AI 서버 전용 키(`X-Internal-Key`)는 개발 중에는 쓰지 않습니다(배포 때 필요하면 `AI_BACKEND_KEY`를 설정하면 헤더가 붙습니다). 사용자는 백엔드가 토큰으로 정하므로 요청에 `userId`를 넣지 않습니다.
 - 토큰이 없거나 `AI_BACKEND_URL`이 비어 있으면 분석만 하고 백엔드는 부르지 않습니다(화자 검증·이벤트 생성 생략). 개발·스크립트용입니다.
 - `AI_API_KEY`가 설정된 경우 `/api/ai/**`에 `X-API-Key` 헤더가 필요합니다(개발용 고정 키). 없거나 다르면 401입니다.
 - 요청 본문이 `AI_MAX_UPLOAD_MB`(기본 10MB, 파일마다)를 넘으면 413입니다. 3초 WAV는 약 96KB입니다.
@@ -223,6 +228,8 @@ val request = Request.Builder().url("$aiBaseUrl/api/ai/analyze")
 
 ## POST /api/ai/analyze/pcm (개발용)
 
+외부에 공개하지 않습니다(프록시 차단, `AI_PCM_ENABLED=0`이면 404). 인증은 `/api/ai/analyze`와 같습니다.
+
 WAV 머리말 없이 PCM 바이트만 보낼 때 씁니다. 응답은 `/api/ai/analyze`와 같고, 위험이면 PCM을 WAV로 감싸 증거 음성으로 올립니다.
 
 - 본문: `application/octet-stream`, 16bit little-endian 모노 PCM
@@ -237,7 +244,7 @@ WAV 머리말 없이 PCM 바이트만 보낼 때 씁니다. 응답은 `/api/ai/a
 - 이탈(`deviated: true`)을 보낸 뒤 다른 신호가 없으면 계속 이탈로 봅니다.
 - 경로로 돌아오거나(재진입) 경로를 수정하면 `deviated: false`를 보냅니다. 두 경우는 같은 신호입니다.
 
-요청 (`application/json`, 백엔드 → AI. 개발 중에는 인증 없음):
+요청 (`application/json`, 백엔드 → AI 내부망 호출. 앱 토큰은 받지 않고, 프록시에서 외부 접근을 막습니다):
 
 | 필드 | 필수 | 형식 | 설명 |
 |---|---|---|---|
@@ -355,7 +362,7 @@ WAV 머리말 없이 PCM 바이트만 보낼 때 씁니다. 응답은 `/api/ai/a
       └ 성공 → 백엔드 POST /api/voice-profiles (이미 있어 409면 PUT /api/voice-profiles/me) → 폰에 200
 ```
 
-- 본문: `multipart/form-data`, 헤더 `Authorization: Bearer <Firebase ID 토큰>` (백엔드가 설정돼 있으면 필수, 없으면 401 `no_token`)
+- 본문: `multipart/form-data`, 헤더 `Authorization: Bearer <Firebase ID 토큰>` (토큰 확인을 켰거나 백엔드가 설정돼 있으면 필수, 없으면 401 `no_token`)
   - `file` (필수): **1단계 평소 목소리** 20~30초 (wav, mp3, m4a 등)
   - `urgent_file` (선택): **2단계 위급할 때 목소리**. "살려주세요"·"도와주세요"·"놔주세요"를 크고 다급하게 3~5번
 - 처리는 동기입니다. CPU 기준 25초 녹음 약 2.7초(2단계 포함 약 3초) + 백엔드 저장 시간.
@@ -498,6 +505,10 @@ Authorization: <폰이 보낸 Firebase ID 토큰 그대로>
 - AI가 만든 PENDING 이벤트는 확정 때 보호자 알림, 확인 질문 응답용 상태 값(예: `CONFIRMED`·`DISMISSED`)
 - 파일 크기: 등록 요청은 파일마다 10MB까지 올 수 있음(`spring.servlet.multipart.max-file-size=10MB`, `max-request-size=25MB`)
 
+**인프라**
+- AI 컨테이너에 `AI_FIREBASE_PROJECT_ID`(Firebase 프로젝트 ID, 비밀값 아님)와 `AI_PCM_ENABLED=0` 설정
+- Caddy에서 `/api/ai/route-status`·`/api/ai/analyze/pcm` 외부 차단
+
 **프론트**
 - 폰에서 `/api/ai/analyze` 호출 (Firebase ID 토큰, 3초 WAV, 같은 구간 움직임, 위치)
 - 워치 움직임 샘플을 묶어 보내기: 지금은 20Hz 샘플을 DataItem 하나로 덮어써 중간 샘플이 빠질 수 있음
@@ -505,7 +516,5 @@ Authorization: <폰이 보낸 Firebase ID 토큰 그대로>
 
 ## 아직 정할 것
 
-- 폰이 밖(LTE)에서 AI 서버에 접속할 주소(HTTPS). AWS 배포 때 결정
-- AI 서버가 토큰을 직접 검증하지 않으므로, 백엔드를 부르지 않는 분석 요청 자체는 누구나 보낼 수 있음. 배포 때 AI 서버에서도 Firebase 토큰 검증을 할지 결정
 - 확인 질문 대기 시간(SDS TBD-6). 지금 이벤트 묶음 시간 30초(`AI_EVENT_GROUP_SEC`)를 같은 값으로 맞출 예정
 - 움직임 점수(FD-017) 계산: 형식은 받고 있으며, 실제 워치 데이터로 기준을 정한 뒤 추가

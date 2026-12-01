@@ -9,7 +9,9 @@ POST /api/ai/route-status   : updateRouteStatus. 백엔드가 경로 이탈·재
 POST /api/ai/voice-profiles : extractVoiceProfile. 음성 등록 녹음 → 화자 임베딩·평소 음량·피치 (FD-016)
                               → 백엔드 registerVoiceProfile(이미 있으면 updateVoiceProfile)로 저장
 
-인증: 폰이 보낸 Authorization(Firebase ID 토큰)을 백엔드 호출에 그대로 넘긴다 (app/backend.py).
+인증: AI_FIREBASE_PROJECT_ID를 설정하면 앱이 부르는 API(analyze·analyze/pcm·voice-profiles)는 Firebase ID 토큰을
+      모델 분석 전에 확인한다 (app/auth.py, 없거나 틀리면 401). 같은 토큰을 백엔드 호출에 그대로 넘긴다 (app/backend.py).
+      route-status는 백엔드가 내부망으로만 부른다(프록시에서 외부 차단). analyze/pcm은 AI_PCM_ENABLED=0이면 꺼진다.
 AI_LOAD_MODELS=0이면 모델을 올리지 않고 더미 응답을 돌려준다(연동 확인용).
 """
 
@@ -25,6 +27,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import backend, config
+from app.auth import require_user
 from app.audio import check_pcm16, duration_sec, load_audio_file, load_pcm16, pcm16_duration_sec, pcm16_to_wav
 from app.events import reporter as event_reporter
 from app.profiles import save_demo
@@ -99,6 +102,10 @@ async def lifespan(app: FastAPI):
         log.info("백엔드 연동: %s, 시연 프로필: %s", config.BACKEND_URL or "-", config.DEMO_PROFILE or "-")
     else:
         log.info("AI_LOAD_MODELS=0: 모델 없이 더미 모드로 시작")
+    if config.FIREBASE_PROJECT_ID:
+        log.info("앱 요청 Firebase 토큰 확인: 켜짐 (프로젝트 %s)", config.FIREBASE_PROJECT_ID)
+    else:
+        log.warning("AI_FIREBASE_PROJECT_ID 미설정: 앱 요청 토큰을 확인하지 않음 (외부 공개 금지)")
     yield
     models.clear()
 
@@ -111,6 +118,11 @@ def verify_api_key(x_api_key: str | None = Header(default=None)):
         (x_api_key or "").encode(), config.API_KEY.encode()
     ):
         raise HTTPException(status_code=401, detail="API 키가 올바르지 않습니다.")
+
+
+def pcm_enabled():
+    if not config.PCM_ENABLED:
+        raise HTTPException(status_code=404, detail="Not Found")
 
 
 def mode() -> str:
@@ -222,7 +234,7 @@ async def run_analysis(waveform, dur: float | None, source: str, received_bytes:
     }
 
 
-@app.post("/api/ai/analyze", dependencies=[Depends(verify_api_key)])
+@app.post("/api/ai/analyze", dependencies=[Depends(verify_api_key), Depends(require_user)])
 async def analyze(
     file: UploadFile = File(...),
     session_id: str | None = Form(default=None, max_length=64),
@@ -257,7 +269,7 @@ async def analyze(
                               authorization, (file.filename, data), motion_data, location)
 
 
-@app.post("/api/ai/analyze/pcm", dependencies=[Depends(verify_api_key)])
+@app.post("/api/ai/analyze/pcm", dependencies=[Depends(pcm_enabled), Depends(verify_api_key), Depends(require_user)])
 async def analyze_pcm(
     request: Request,
     sample_rate: int | None = Query(default=None, ge=8000, le=48000),
@@ -320,7 +332,7 @@ async def read_upload(f: UploadFile) -> bytes:
     return data
 
 
-@app.post("/api/ai/voice-profiles", dependencies=[Depends(verify_api_key)])
+@app.post("/api/ai/voice-profiles", dependencies=[Depends(verify_api_key), Depends(require_user)])
 async def voice_profile(
     file: UploadFile = File(...),
     urgent_file: UploadFile | None = File(default=None),

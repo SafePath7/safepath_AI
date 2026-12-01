@@ -55,9 +55,9 @@ def normalize(raw: dict) -> dict:
 
 
 def token_subject(token: str | None) -> str | None:
-    """Firebase ID 토큰(JWT)의 sub(=Firebase UID). 서명은 확인하지 않는다.
+    """Firebase ID 토큰(JWT)의 sub(=Firebase UID). 서명은 여기서 확인하지 않는다.
 
-    캐시를 사용자별로 묶는 데만 쓴다. 신원 확인은 토큰을 받은 백엔드가 한다.
+    캐시를 사용자별로 묶는 데만 쓴다. 서명 확인은 요청 입구(app/auth.py, AI_FIREBASE_PROJECT_ID 설정 시)와 백엔드가 한다.
     """
     if not token:
         return None
