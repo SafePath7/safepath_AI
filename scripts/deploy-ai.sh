@@ -24,7 +24,7 @@ docker inspect safepath-ai >/dev/null
 docker inspect safepath-ai | python3 -c '
 import json, sys
 c = json.load(sys.stdin)[0]
-allowed = {"AI_LOAD_MODELS", "AI_MODEL_CACHE_DIR", "AI_MAX_UPLOAD_MB", "HF_HOME", "AI_BACKEND_URL", "AI_BACKEND_KEY", "SSL_CERT_FILE", "NO_PROXY", "PATH", "LANG", "GPG_KEY", "PYTHON_VERSION", "PYTHON_SHA256", "PYTHONUNBUFFERED"}
+allowed = {"AI_LOAD_MODELS", "AI_MODEL_CACHE_DIR", "AI_MAX_UPLOAD_MB", "HF_HOME", "AI_BACKEND_URL", "AI_BACKEND_KEY", "AI_FIREBASE_PROJECT_ID", "AI_PCM_ENABLED", "SSL_CERT_FILE", "NO_PROXY", "PATH", "LANG", "GPG_KEY", "PYTHON_VERSION", "PYTHON_SHA256", "PYTHONUNBUFFERED"}
 unexpected = [e.split("=", 1)[0] for e in c["Config"]["Env"] if e.split("=", 1)[0] not in allowed]
 if unexpected:
     print("Additional container settings require review:", ", ".join(unexpected), file=sys.stderr)

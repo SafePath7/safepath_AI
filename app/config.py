@@ -107,5 +107,11 @@ PCM_SAMPLE_RATE: int = int(_str("AI_PCM_SAMPLE_RATE", "16000"))
 MAX_UPLOAD_MB: float = float(_str("AI_MAX_UPLOAD_MB", "10"))
 
 # 설정하면 /api/ai/** 요청에 X-API-Key 헤더가 필요하다 (개발용 고정 키).
-# 사용자 인증은 폰이 보낸 Firebase 토큰을 백엔드가 확인한다 (AI 서버는 그대로 전달).
 API_KEY: str | None = os.getenv("AI_API_KEY", "").strip() or None
+
+# 앱 요청 인증 (app/auth.py). 설정하면 /api/ai/analyze·analyze/pcm·voice-profiles에 유효한 Firebase ID 토큰이 필요하다.
+# 비워 두면 토큰을 확인하지 않는다(로컬 개발·테스트). 비밀값이 아니다(Firebase 프로젝트 ID).
+FIREBASE_PROJECT_ID: str | None = os.getenv("AI_FIREBASE_PROJECT_ID", "").strip() or None
+
+# 0이면 /api/ai/analyze/pcm(개발·테스트용 원시 PCM 입력)을 끈다 (404).
+PCM_ENABLED: bool = _bool("AI_PCM_ENABLED", True)
