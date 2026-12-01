@@ -60,7 +60,7 @@ docker run -d --name safepath-ai --restart unless-stopped \
   -p 127.0.0.1:8000:8000 \
   -e AI_LOAD_MODELS=1 -e AI_MODEL_CACHE_DIR=/cache/models \
   -e HF_HOME=/cache/huggingface -v safepath-model-cache:/cache "${extra_args[@]}" \
-  -e AI_MAX_UPLOAD_MB=25 "$image" >/dev/null
+  -e AI_MAX_UPLOAD_MB=10 "$image" >/dev/null
 for attempt in $(seq 1 120); do
   if curl -fsS --max-time 3 http://127.0.0.1:8000/health | python3 -c \
     'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status")=="ok" and d.get("mode")=="model" and {"whisper","yamnet","speaker"}.issubset(d.get("models_loaded",[])) else 1)' 2>/dev/null; then
