@@ -12,6 +12,7 @@ POST /api/ai/voice-profiles : extractVoiceProfile. 음성 등록 녹음 → 화�
 인증: AI_FIREBASE_PROJECT_ID를 설정하면 앱이 부르는 API(analyze·analyze/pcm·voice-profiles)는 Firebase ID 토큰을
       모델 분석 전에 확인한다 (app/auth.py, 없거나 틀리면 401). 같은 토큰을 백엔드 호출에 그대로 넘긴다 (app/backend.py).
       route-status는 백엔드가 내부망으로만 부른다(프록시에서 외부 차단). analyze/pcm은 AI_PCM_ENABLED=0이면 꺼진다.
+같은 세션의 앞 요청이 아직 소리 분석 중이면 새 창은 소리 분석을 건너뛰고 움직임만 본다(skipped="busy", AI_SKIP_WHEN_BUSY).
 AI_LOAD_MODELS=0이면 모델을 올리지 않고 더미 응답을 돌려준다(연동 확인용).
 """
 
@@ -194,17 +195,42 @@ def route_log(r: dict | None) -> str:
     return f"deviated,+{r['applied']:.2f}"
 
 
+# 소리 분석 중인 세션 → 시작 시각(monotonic). 이벤트 루프에서만 읽고 쓰므로 잠금이 필요 없다.
+analyzing: dict[str, float] = {}
+
+
+def busy(session_id: str | None) -> bool:
+    """같은 세션의 앞 요청이 아직 소리 분석 중인지 (AI_SKIP_WHEN_BUSY)."""
+    if not (config.SKIP_WHEN_BUSY and session_id) or session_id not in analyzing:
+        return False
+    return time.monotonic() - analyzing[session_id] < config.BUSY_MAX_SEC
+
+
 async def run_analysis(waveform, dur: float | None, source: str, received_bytes: int, meta: dict, started: float,
                        token: str | None, clip: tuple[str, bytes] | None,
                        motion: dict | None = None, location: dict | None = None) -> dict:
-    if models and waveform is not None:
+    session_id = meta["session_id"]
+    skipped = None
+    if models and waveform is not None and busy(session_id):
+        from app.detectors.audio_detector import analyze_motion_only
+
+        skipped = "busy"  # 소리 분석은 건너뛰고 움직임만 본다
+        result = analyze_motion_only(motion, route_store.get(session_id))
+    elif models and waveform is not None:
         from app.detectors.audio_detector import analyze_clip
 
         # 화자 검증용 프로필: 귀가 세션마다 한 번 받아 둔다. 받아 오는 중이면 검증 없이 분석한다.
-        profile_status, profile = profile_store.get(meta["session_id"], token)
-        # 추론은 동기 작업이므로 이벤트 루프를 막지 않게 스레드풀에서 돌린다.
-        result = await run_in_threadpool(analyze_clip, models, waveform, profile, profile_status,
-                                         meta["session_id"], motion, route_store.get(meta["session_id"]))
+        profile_status, profile = profile_store.get(session_id, token)
+        mark = time.monotonic()
+        if session_id:
+            analyzing[session_id] = mark
+        try:
+            # 추론은 동기 작업이므로 이벤트 루프를 막지 않게 스레드풀에서 돌린다.
+            result = await run_in_threadpool(analyze_clip, models, waveform, profile, profile_status,
+                                             session_id, motion, route_store.get(session_id))
+        finally:
+            if session_id and analyzing.get(session_id) == mark:  # 멈춘 것으로 본 앞 분석이 뒤 표시를 지우지 않게
+                analyzing.pop(session_id, None)
     else:
         result = {**DUMMY_RESULT, "route": route_store.get(meta["session_id"])}
     # 위험이면 백엔드에 위험 이벤트를 만들고(같은 세션 30초 안이면 묶음) id를 돌려준다
@@ -214,12 +240,13 @@ async def run_analysis(waveform, dur: float | None, source: str, received_bytes:
     # lag: 녹음 시각 → 분석 완료. 워치·서버 시계 차이가 섞여 있어 참고용(늘어나는지만 본다).
     lag = int(time.time() * 1000) - meta["captured_at"] if meta["captured_at"] else None
     log.info("analyze source=%s session=%s seq=%s bytes=%d duration=%s mode=%s "
-             "risk=%.2f type=%s loud=%s motion=%s speaker=%s route=%s event=%s/%s location=%s processing_ms=%d lag_ms=%s",
+             "risk=%.2f type=%s loud=%s motion=%s speaker=%s route=%s event=%s/%s location=%s skipped=%s "
+             "processing_ms=%d lag_ms=%s",
              source, meta["session_id"], meta["seq"], received_bytes, dur, mode(),
              result["risk_score"], result["risk_type"], loud_log(result.get("loudness")),
              motion_log(result.get("motion"), motion), speaker_log(result["speaker"]), route_log(result.get("route")),
              event_status, event_id,
-             "yes" if location else "-", processing_ms, lag)
+             "yes" if location else "-", skipped or "-", processing_ms, lag)
     return {
         "session_id": meta["session_id"],
         "seq": meta["seq"],
@@ -230,6 +257,7 @@ async def run_analysis(waveform, dur: float | None, source: str, received_bytes:
         "processing_ms": processing_ms,
         "event_id": event_id,
         "event_status": event_status,
+        "skipped": skipped,
         **result,
     }
 

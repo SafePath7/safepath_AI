@@ -112,6 +112,7 @@ val request = Request.Builder().url("$aiBaseUrl/api/ai/analyze")
   "processing_ms": 540,
   "event_id": 101,
   "event_status": "created",
+  "skipped": null,
   "risk_score": 1.0,
   "risk_type": "danger_phrase",
   "is_danger": true,
@@ -142,13 +143,14 @@ val request = Request.Builder().url("$aiBaseUrl/api/ai/analyze")
 | `mode` | `dummy`면 모델 없이 고정값(위험 없음)을 돌려준 것. 형식은 모델 모드와 같습니다. |
 | `received_bytes` / `duration_sec` | 받은 바이트 수 / 오디오 길이(초). 더미 모드는 디코딩하지 않아 `null`입니다. |
 | `processing_ms` | AI 서버가 요청을 받아 응답을 만들기까지 걸린 시간 |
+| `skipped` | 보통 `null`. `busy`면 같은 세션의 앞 요청이 아직 소리를 분석 중이라 이 창은 **소리 분석을 건너뛰고 움직임(·경로 이탈)만** 봤다는 뜻입니다(`whisper.status`도 `skipped`). 3초 창이 1초씩 겹치므로 말은 다음 창에서 다시 분석됩니다. 폰은 정상 응답으로 처리하면 됩니다. 증거 녹음 이어 붙이기는 그대로 합니다. |
 | **`risk_score`** | 종합 위험도 0~1 (FD-018). 0.5 이상이면 위험 |
 | **`risk_type`** | 위험 유형 (아래 표). 위험이 아니면 `null` |
 | **`is_danger`** | `risk_score`가 `AI_RISK_THRESHOLD`(SDS TBD-5, 기본 0.5) 이상이면 `true` |
 | `signals` | 종합에 쓴 신호와 점수(큰 순서). 여러 신호가 함께 나왔는지 볼 때 씁니다 |
 | **`event_id`** | 백엔드 위험 이벤트 id. 이 창에서 만들었거나(`created`) 확인 대기 중인 이벤트에 묶였으면(`grouped`) 값이 있고, 아니면 `null`. 폰은 이 id로 워치 확인 질문을 띄우고 응답을 `PATCH /api/risk-events/{eventId}/status`로 보냅니다. |
 | `event_status` | `created` 새로 만듦 / `grouped` 대기 중 이벤트에 묶음 / `none` 위험 아님 / `failed` 백엔드 생성 실패 / `off` 토큰·세션·백엔드 설정 없음 |
-| `whisper.status` | `ok` 인식함 / `silence` 무음 / `no_speech` 말소리 없음 / `error` 인식 실패 / `skipped` 더미 모드. `ok`가 아니면 점수 0 (FD-014) |
+| `whisper.status` | `ok` 인식함 / `silence` 무음 / `no_speech` 말소리 없음 / `error` 인식 실패 / `skipped` 더미 모드·앞 요청 분석 중(`skipped: busy`). `ok`가 아니면 점수 0 (FD-014). 응답이 30~40ms로 빠르면 대부분 `silence`·`no_speech`입니다. |
 | `whisper.text` / `score` / `matches` | 인식 텍스트, 위험 문구 점수 0~1, 찾은 위험 문구 |
 | `yamnet.categories` | 소리 종류별 YAMNet 점수. 지금은 판정이 아니라 큰 소리의 이름(`scream` 등)을 붙이는 데만 씁니다 |
 | `loudness` | 갑자기 큰 소리 점수와 근거: 가장 큰 순간 음량, 배경 음량, 배경 대비 상승(`jump_db`), 평소 말소리 대비(`over_speech_db`) |
