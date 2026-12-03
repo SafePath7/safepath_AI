@@ -38,11 +38,30 @@ DANGER_CLASSES = [c for classes in DANGER_CATEGORIES.values() for c in classes]
 
 
 # ── 모델 로드 (서버 시작 시 한 번) ─────────────────────────────
+def limit_threads(n: int) -> None:
+    """TensorFlow·PyTorch 계산 스레드를 n개로 (Whisper는 WhisperModel(cpu_threads)로 따로). 모델 적재 전에 부른다."""
+    if n <= 0:
+        return
+    import tensorflow as tf
+    import torch
+
+    try:
+        tf.config.threading.set_intra_op_parallelism_threads(n)
+        tf.config.threading.set_inter_op_parallelism_threads(1)
+    except RuntimeError:  # TF가 이미 초기화됨 (테스트에서 여러 번 적재할 때)
+        log.warning("TensorFlow 스레드 수를 바꾸지 못함 (이미 초기화됨)")
+    torch.set_num_threads(n)
+
+
 def load_models() -> dict:
     from faster_whisper import WhisperModel
 
+    limit_threads(config.CPU_THREADS)
+    log.info("모델 계산: 스레드 %s, %s, Whisper beam %d, 다시 디코딩 %s",
+             config.CPU_THREADS or "기본", "동시" if config.MODEL_PARALLEL else "차례로",
+             config.WHISPER_BEAM_SIZE, "켬" if config.WHISPER_FALLBACK else "끔")
     t = time.perf_counter()
-    whisper = WhisperModel(config.WHISPER_MODEL, device="cpu", compute_type="int8")
+    whisper = WhisperModel(config.WHISPER_MODEL, device="cpu", compute_type="int8", cpu_threads=config.CPU_THREADS)
     log.info("Whisper(%s) 로드 %.1fs", config.WHISPER_MODEL, time.perf_counter() - t)
 
     t = time.perf_counter()
@@ -106,6 +125,9 @@ def has_speech(waveform: np.ndarray) -> bool:
     return bool(get_speech_timestamps(waveform, VadOptions(min_speech_duration_ms=250)))
 
 
+WHISPER_TEMPERATURES = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)  # faster-whisper 기본값
+
+
 def analyze_voice(whisper_model, waveform: np.ndarray) -> dict:
     """waveform: 16kHz mono float32. SDS FD-014 처리 흐름과 예외 처리를 따른다.
 
@@ -124,6 +146,9 @@ def analyze_voice(whisper_model, waveform: np.ndarray) -> dict:
             language="ko",
             vad_filter=True,                    # 말소리 사이 무음 구간을 잘라 환각을 줄인다
             condition_on_previous_text=False,   # 짧은 청크에서 같은 문장을 반복 출력하는 현상 방지
+            beam_size=config.WHISPER_BEAM_SIZE,
+            # 다시 디코딩을 끄면 온도 0으로 한 번만 디코딩한다
+            temperature=WHISPER_TEMPERATURES if config.WHISPER_FALLBACK else 0.0,
             hotwords=" ".join(DANGER_PHRASES) if config.WHISPER_HOTWORDS else None,
         )
         text = " ".join(seg.text.strip() for seg in segments).strip()
@@ -217,6 +242,27 @@ def run_yamnet(yamnet_model, danger_index: dict, waveform: np.ndarray) -> dict:
 
 
 # ── 병렬 실행 ───────────────────────────────────────────────────
+def analyze_motion_only(motion: dict | None = None, route: dict | None = None) -> dict:
+    """소리 모델을 돌리지 않고 움직임(·경로 이탈)만 본다. 같은 세션의 앞 요청이 아직 분석 중일 때 쓴다.
+
+    움직임 계산은 가벼워서, 소리 분석을 건너뛰어도 낙상·충격은 놓치지 않는다.
+    """
+    from app.detectors.loudness import empty_loudness_result
+    from app.detectors.motion import analyze_motion
+    from app.detectors.speaker import verify_result
+
+    whisper_result, yamnet_result = voice_result("skipped"), empty_sound_result()
+    loudness_result, speaker_result = empty_loudness_result("skipped"), verify_result("skipped")
+    motion_result = analyze_motion(motion)
+    route_result = dict(route) if route else None
+    risk = combine(whisper_result, yamnet_result, speaker_result, loudness_result, motion_result, route_result)
+    out = {**risk, "whisper": whisper_result, "yamnet": yamnet_result, "loudness": loudness_result,
+           "motion": motion_result, "speaker": speaker_result}
+    if route_result is not None:
+        out["route"] = route_result
+    return out
+
+
 def analyze_clip(models: dict, waveform: np.ndarray, profile: dict | None = None,
                  profile_status: str = "off", session_id: str | None = None, motion: dict | None = None,
                  route: dict | None = None) -> dict:
@@ -230,7 +276,7 @@ def analyze_clip(models: dict, waveform: np.ndarray, profile: dict | None = None
     from app.detectors.motion import analyze_motion
     from app.detectors.speaker import verify_result, verify_voice
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=3 if config.MODEL_PARALLEL else 1) as pool:
         f_whisper = pool.submit(analyze_voice, models["whisper"], waveform)
         f_yamnet = pool.submit(run_yamnet, models["yamnet"], models["yamnet_danger_index"], waveform)
         f_speaker = None

@@ -31,6 +31,24 @@ SILENCE_DBFS: float = float(_str("AI_SILENCE_DBFS", "-50"))
 # Whisper hotwords: 위험 문구 쪽으로 디코딩을 유도한다. 한국어 평가에서 탐지율은 올랐지만 짧은 청크의 일상 대화 오탐(최대 29%)이 생겨 기본으로 끈다.
 WHISPER_HOTWORDS: bool = _bool("AI_WHISPER_HOTWORDS", False)
 
+# Whisper 디코딩 속도. beam 크기(1이면 탐욕 디코딩)와, 결과가 불안정할 때 온도를 올려 최대 5번 다시 디코딩할지.
+# 외침·잡음 구간에서 다시 디코딩이 반복되면 한 창이 수 초~수십 초 걸린다. 2코어 실측(docs/models "처리 시간"):
+#   다시 디코딩 끄기 → 최대 9.3초 → 1.8초, 위험 창 13 → 12. beam 1은 더 빠르지만 같은 말 반복·누락이 늘어 5 유지.
+WHISPER_BEAM_SIZE: int = int(_str("AI_WHISPER_BEAM_SIZE", "5"))
+WHISPER_FALLBACK: bool = _bool("AI_WHISPER_FALLBACK", False)
+
+# 모델 계산 스레드 수 (Whisper·YAMNet·화자 모델 각각). 0이면 라이브러리 기본값.
+# 2코어 실측에서는 기본값 + 동시 실행이 가장 빨랐다(1·2개로 줄이거나 차례로 돌리면 느려짐). 다른 서버에서 비교할 때만 바꾼다.
+CPU_THREADS: int = int(_str("AI_CPU_THREADS", "0"))
+# 세 모델을 동시에 돌릴지(1) 차례로 돌릴지(0).
+MODEL_PARALLEL: bool = _bool("AI_MODEL_PARALLEL", True)
+
+# 같은 세션의 앞 요청이 아직 소리 분석 중이면 새 창은 소리 분석을 건너뛰고 움직임만 본다(응답 skipped="busy").
+# 폰이 시간 초과로 포기한 요청도 서버는 끝까지 계산하므로, 이게 없으면 요청이 겹쳐 쌓이며 점점 느려진다.
+# 3초 창이 1초씩 겹쳐 오므로 건너뛴 창의 말은 다음 창에 대부분 다시 들어 있다.
+SKIP_WHEN_BUSY: bool = _bool("AI_SKIP_WHEN_BUSY", True)
+BUSY_MAX_SEC: float = float(_str("AI_BUSY_MAX_SEC", "60"))  # 이보다 오래 걸린 분석은 멈춘 것으로 보고 무시
+
 # 음성 프로필 등록(FD-016) 녹음 품질 기준. 미달이면 422로 재녹음 안내.
 #   말소리 최소 길이(초): 화자 임베딩은 3초 이상이면 동작하지만 평소 피치·음량을 안정적으로 재려면 더 필요하다.
 ENROLL_MIN_SPEECH_SEC: float = float(_str("AI_ENROLL_MIN_SPEECH_SEC", "8"))
