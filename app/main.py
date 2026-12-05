@@ -199,6 +199,14 @@ def route_log(r: dict | None) -> str:
 analyzing: dict[str, float] = {}
 
 
+def recording_event_of(recording: str | None, event_id: int | None) -> int | None:
+    """recording=1(true)이고 event_id가 있으면 그 이벤트 id. 둘 중 하나라도 없으면 녹음하지 않는다."""
+    on = (recording or "").strip().lower() in ("1", "true", "yes")
+    if on and event_id is None:
+        log.warning("recording=1인데 event_id가 없어 확정 이후 녹음을 하지 않음")
+    return event_id if on else None
+
+
 def busy(session_id: str | None) -> bool:
     """같은 세션의 앞 요청이 아직 소리 분석 중인지 (AI_SKIP_WHEN_BUSY)."""
     if not (config.SKIP_WHEN_BUSY and session_id) or session_id not in analyzing:
@@ -208,7 +216,8 @@ def busy(session_id: str | None) -> bool:
 
 async def run_analysis(waveform, dur: float | None, source: str, received_bytes: int, meta: dict, started: float,
                        token: str | None, clip: tuple[str, bytes] | None,
-                       motion: dict | None = None, location: dict | None = None) -> dict:
+                       motion: dict | None = None, location: dict | None = None,
+                       recording_event: int | None = None) -> dict:
     session_id = meta["session_id"]
     skipped = None
     if models and waveform is not None and busy(session_id):
@@ -234,18 +243,20 @@ async def run_analysis(waveform, dur: float | None, source: str, received_bytes:
     else:
         result = {**DUMMY_RESULT, "route": route_store.get(meta["session_id"])}
     # 위험이면 백엔드에 위험 이벤트를 만들고(같은 세션 30초 안이면 묶음) id를 돌려준다
+    # recording_event가 있으면(확정 이후) 위험 여부와 상관없이 소리를 그 이벤트에 계속 올린다
     event_id, event_status = await run_in_threadpool(
-        event_reporter.report, result, meta, token, clip, motion, location)
+        event_reporter.report, result, meta, token, clip, motion, location, recording_event)
+    recording = event_reporter.recording_of(session_id)
     processing_ms = round((time.perf_counter() - started) * 1000)
     # lag: 녹음 시각 → 분석 완료. 워치·서버 시계 차이가 섞여 있어 참고용(늘어나는지만 본다).
     lag = int(time.time() * 1000) - meta["captured_at"] if meta["captured_at"] else None
     log.info("analyze source=%s session=%s seq=%s bytes=%d duration=%s mode=%s "
-             "risk=%.2f type=%s loud=%s motion=%s speaker=%s route=%s event=%s/%s location=%s skipped=%s "
+             "risk=%.2f type=%s loud=%s motion=%s speaker=%s route=%s event=%s/%s recording=%s location=%s skipped=%s "
              "processing_ms=%d lag_ms=%s",
              source, meta["session_id"], meta["seq"], received_bytes, dur, mode(),
              result["risk_score"], result["risk_type"], loud_log(result.get("loudness")),
              motion_log(result.get("motion"), motion), speaker_log(result["speaker"]), route_log(result.get("route")),
-             event_status, event_id,
+             event_status, event_id, recording or "-",
              "yes" if location else "-", skipped or "-", processing_ms, lag)
     return {
         "session_id": meta["session_id"],
@@ -258,6 +269,7 @@ async def run_analysis(waveform, dur: float | None, source: str, received_bytes:
         "event_id": event_id,
         "event_status": event_status,
         "skipped": skipped,
+        "recording_event_id": recording,
         **result,
     }
 
@@ -273,9 +285,14 @@ async def analyze(
     lng: float | None = Form(default=None, ge=-180, le=180),
     accuracy_m: float | None = Form(default=None, ge=0),
     location_at: int | None = Form(default=None, ge=0),
+    recording: str | None = Form(default=None, max_length=8),
+    event_id: int | None = Form(default=None, ge=1),
     authorization: str | None = Header(default=None),
 ):
-    """analyzeRisk: 폰이 1초마다 보내는 최근 3초 음성 + 움직임·위치 → 위험도·위험 유형 (+ 위험 이벤트 id)."""
+    """analyzeRisk: 폰이 1초마다 보내는 최근 3초 음성 + 움직임·위치 → 위험도·위험 유형 (+ 위험 이벤트 id).
+
+    recording=1 + event_id: 확정(CONFIRMED) 이후 귀가 세션이 끝날 때까지 폰이 붙인다. 소리를 그 이벤트에 계속 올린다.
+    """
     started = time.perf_counter()
     meta = clip_meta(session_id, seq, captured_at)
     motion_data = parse_motion(motion)
@@ -294,7 +311,8 @@ async def analyze(
             raise HTTPException(status_code=400, detail=f"오디오를 읽을 수 없습니다: {exc}") from exc
         dur = duration_sec(waveform)
     return await run_analysis(waveform, dur, f"file:{file.filename}", len(data), meta, started,
-                              authorization, (file.filename, data), motion_data, location)
+                              authorization, (file.filename, data), motion_data, location,
+                              recording_event_of(recording, event_id))
 
 
 @app.post("/api/ai/analyze/pcm", dependencies=[Depends(pcm_enabled), Depends(verify_api_key), Depends(require_user)])

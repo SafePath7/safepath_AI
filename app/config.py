@@ -49,6 +49,11 @@ MODEL_PARALLEL: bool = _bool("AI_MODEL_PARALLEL", True)
 SKIP_WHEN_BUSY: bool = _bool("AI_SKIP_WHEN_BUSY", True)
 BUSY_MAX_SEC: float = float(_str("AI_BUSY_MAX_SEC", "60"))  # 이보다 오래 걸린 분석은 멈춘 것으로 보고 무시
 
+# 확정 이후 녹음 (app/events.py): 폰이 recording=1·event_id를 보내는 동안 소리를 이 길이(초)마다 올리고,
+# 이 시간(초) 동안 요청이 없으면 세션이 끝난 것으로 보고 마감한다. 30초 WAV는 약 1MB (백엔드 파일 제한 10MB).
+RECORD_CHUNK_SEC: float = float(_str("AI_RECORD_CHUNK_SEC", "30"))
+RECORD_IDLE_SEC: float = float(_str("AI_RECORD_IDLE_SEC", "60"))
+
 # 음성 프로필 등록(FD-016) 녹음 품질 기준. 미달이면 422로 재녹음 안내.
 #   말소리 최소 길이(초): 화자 임베딩은 3초 이상이면 동작하지만 평소 피치·음량을 안정적으로 재려면 더 필요하다.
 ENROLL_MIN_SPEECH_SEC: float = float(_str("AI_ENROLL_MIN_SPEECH_SEC", "8"))

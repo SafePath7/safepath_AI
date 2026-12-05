@@ -160,7 +160,7 @@ def test_analyze_accepts_motion_and_location(monkeypatch):
 
     seen = {}
     monkeypatch.setattr(events.reporter, "report",
-                        lambda result, meta, token, clip, motion, location: seen.update(
+                        lambda result, meta, token, clip, motion, location, recording_event=None: seen.update(
                             motion=motion, location=location, token=token, clip=clip) or (None, "off"))
     form = {"session_id": "s-1", "motion": '{"rate_hz": 20, "samples": [[0, 0.1, 9.8, 0.2, 0, 0.1, 0]]}',
             "lat": "37.5", "lng": "127.0", "accuracy_m": "12"}
@@ -170,6 +170,25 @@ def test_analyze_accepts_motion_and_location(monkeypatch):
     assert r.status_code == 200 and bad.status_code == 400
     assert seen["motion"]["samples"][0][2] == 9.8 and seen["location"]["lat"] == 37.5
     assert seen["token"] == AUTH["Authorization"] and seen["clip"] == ("voice_1.wav", b"RIFF0000")
+
+
+def test_analyze_passes_confirmed_recording_fields(monkeypatch):
+    # 폰은 확정(CONFIRMED) 이후 recording=1, event_id=<확정 이벤트>를 붙인다. 둘 다 있어야 녹음한다.
+    from app import events
+
+    seen = []
+    monkeypatch.setattr(events.reporter, "report",
+                        lambda *args: seen.append(args[6] if len(args) > 6 else None) or (None, "off"))
+    wav = {"file": ("voice_1.wav", b"RIFF0000", "audio/wav")}
+    with TestClient(app) as c:
+        on = c.post("/api/ai/analyze", files=wav, data={"session_id": "s-1", "recording": "1", "event_id": "7"})
+        c.post("/api/ai/analyze", files=wav, data={"session_id": "s-1", "recording": "1"})  # event_id 없음
+        c.post("/api/ai/analyze", files=wav, data={"session_id": "s-1", "event_id": "7"})   # recording 없음
+        c.post("/api/ai/analyze", files=wav, data={"session_id": "s-1"})
+        bad = c.post("/api/ai/analyze", files=wav, data={"session_id": "s-1", "recording": "1", "event_id": "0"})
+    assert on.status_code == 200 and "recording_event_id" in on.json()
+    assert seen == [7, None, None, None]
+    assert bad.status_code == 422
 
 
 def test_old_paths_are_gone():
