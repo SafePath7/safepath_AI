@@ -271,3 +271,108 @@ def test_long_dropout_is_recorded_as_gap(monkeypatch, fake_backend):
     r.finish(META["session_id"], 101)
     files = uploaded_files(fake_backend)
     assert len(json.loads(files["event_101_audio.json"])["gapsAtSec"]) == 1
+
+
+# ---- 확정 이후 녹음 (recording=1, event_id) ----
+
+def event_files(fb, event_id, last, timeout=10.0):
+    """이벤트 event_id에 올라온 파일 {이름: 내용}. last 파일이 올 때까지 기다린다."""
+    end = time.time() + timeout
+    path = f"/api/risk-events/{event_id}/medias"
+    while True:
+        files = {}
+        for u in fb.find("POST", path):
+            p = parse_multipart(u["ctype"], u["body"])
+            files[p["file"][0]] = p["file"][1]
+        if last in files or time.time() > end:
+            return files
+        time.sleep(0.05)
+
+
+def test_confirmed_recording_continues_group_without_gap(monkeypatch, fake_backend):
+    # 20초에 위험 → 의심 단계(그룹) 녹음, 25초쯤 확정(recording=1) → 그룹이 끝난 바로 다음 바이트부터 30초 조각
+    monkeypatch.setattr(config, "EVENT_PREROLL_SEC", 10)
+    stream, wins = phone_windows(120, seed=11)
+    r = EventReporter()
+    trigger = next(i for i, w in enumerate(wins) if w[3] >= 20 * SR * 2)
+    confirm = next(i for i, w in enumerate(wins) if w[3] >= 25 * SR * 2)
+    close_at = next(i for i, w in enumerate(wins) if w[3] >= 50 * SR * 2)
+    for i, (seq, cap, w, pos) in enumerate(wins):
+        res = danger() if i == trigger else SAFE
+        rec = 101 if i >= confirm else None
+        r.report(res, {**META, "seq": seq, "captured_at": cap}, TOKEN, (f"voice_{cap}.wav", w), None, None, rec)
+        if i == trigger:
+            start = pos - 10 * SR * 2
+        if i == close_at:
+            r.finish(META["session_id"], 101)  # 의심 단계 30초 끝 (타이머 대신)
+    assert r.recording_of(META["session_id"]) == 101
+    r.end_recording(META["session_id"], 101)  # 세션 끝 (요청이 끊김)
+    assert r.recording_of(META["session_id"]) is None
+    files = event_files(fake_backend, 101, "event_101_rec.json")
+    info = json.loads(files["event_101_rec.json"])
+    assert info["continuesGroup"] is True and info["gapsAtSec"] == []
+    group = wav_pcm(files["event_101_full.wav"])
+    after = b"".join(wav_pcm(files[n]) for n in info["chunks"])
+    assert group + after == stream[start:]  # 직전 10초부터 세션 끝까지 원본과 같음
+    # 폰 조각(0.5~1.4초) 단위로 쌓이므로 30초를 넘는 순간 올린다
+    assert [30 <= len(wav_pcm(files[n])) / 2 / SR < 31.5 for n in info["chunks"][:-1]] == [True, True]
+    assert info["durationSec"] == round(len(after) / 2 / SR, 2)
+    windows = sum(len(json.loads(files[n.replace(".wav", ".json")])["windows"]) for n in info["chunks"])
+    assert windows == len(wins) - close_at - 1  # 그룹이 끝난 뒤 창마다 분석 결과
+
+
+def test_confirmed_recording_after_group_closed_starts_from_memory(monkeypatch, fake_backend):
+    # 확정이 의심 단계가 끝나고 한참 뒤에 오면, 메모리에 남은 직전 소리부터 원본 그대로 잇는다
+    monkeypatch.setattr(config, "EVENT_PREROLL_SEC", 10)
+    stream, wins = phone_windows(80, seed=12)
+    r = EventReporter()
+    trigger = next(i for i, w in enumerate(wins) if w[3] >= 5 * SR * 2)
+    close_at = next(i for i, w in enumerate(wins) if w[3] >= 20 * SR * 2)
+    confirm = next(i for i, w in enumerate(wins) if w[3] >= 50 * SR * 2)
+    for i, (seq, cap, w, pos) in enumerate(wins):
+        rec = 101 if i >= confirm else None
+        r.report(danger() if i == trigger else SAFE, {**META, "seq": seq, "captured_at": cap}, TOKEN,
+                 ("v.wav", w), None, None, rec)
+        if i == close_at:
+            r.finish(META["session_id"], 101)
+    r.end_recording(META["session_id"], 101)
+    files = event_files(fake_backend, 101, "event_101_rec.json")
+    info = json.loads(files["event_101_rec.json"])
+    after = b"".join(wav_pcm(files[n]) for n in info["chunks"])
+    assert info["continuesGroup"] is False
+    assert stream.endswith(after) and len(after) >= (len(stream) - wins[confirm][3]) + 9 * SR * 2
+
+
+def test_recording_stops_when_phone_drops_flag(fake_backend):
+    _, wins = phone_windows(15, seed=13)
+    r = EventReporter()
+    for i, (seq, cap, w, _) in enumerate(wins):
+        rec = 77 if i < len(wins) // 2 else None
+        assert r.report(SAFE, {**META, "seq": seq, "captured_at": cap}, TOKEN, ("v.wav", w), None, None, rec) \
+            == (None, "none")  # 녹음 중이어도 위험이 아니면 이벤트 상태는 그대로
+    assert r.recording_of(META["session_id"]) is None
+    files = event_files(fake_backend, 77, "event_77_rec.json")
+    info = json.loads(files["event_77_rec.json"])
+    assert info["chunks"] == ["event_77_rec_001.wav"] and info["continuesGroup"] is False
+    assert not fake_backend.find("POST", "/api/risk-events/101")  # 새 이벤트는 만들지 않음
+
+
+def test_recording_ends_after_idle(monkeypatch, fake_backend):
+    monkeypatch.setattr(config, "RECORD_IDLE_SEC", 0.2)
+    _, wins = phone_windows(6, seed=14)
+    r = EventReporter()
+    for seq, cap, w, _ in wins:
+        r.report(SAFE, {**META, "seq": seq, "captured_at": cap}, TOKEN, ("v.wav", w), None, None, 77)
+    files = event_files(fake_backend, 77, "event_77_rec.json", timeout=3)
+    assert "event_77_rec.json" in files and r.recording_of(META["session_id"]) is None
+
+
+def test_recording_switches_to_new_confirmed_event(fake_backend):
+    _, wins = phone_windows(10, seed=15)
+    r = EventReporter()
+    for i, (seq, cap, w, _) in enumerate(wins):
+        r.report(SAFE, {**META, "seq": seq, "captured_at": cap}, TOKEN, ("v.wav", w), None, None,
+                 77 if i < 4 else 78)
+    assert "event_77_rec.json" in event_files(fake_backend, 77, "event_77_rec.json")  # 앞 녹음은 마감
+    assert r.recording_of(META["session_id"]) == 78
+    r.clear()

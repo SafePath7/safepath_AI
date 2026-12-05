@@ -20,7 +20,16 @@
     - 끝나면 직전 소리부터 끝까지 한 파일(event_<id>_full.wav)과 녹음 정보(event_<id>_audio.json)를 올린다.
     보호자 알림은 백엔드가 확인(CONFIRMED) 때 보낸다. AI 서버는 알림을 보내지 않는다.
 
-이어 붙일 수 없는 입력(WAV가 아닌 파일 등)이면 받은 창을 3초마다 그대로 올린다.
+확정 이후 녹음 (폰이 recording=1, event_id=<확정 이벤트>를 보내는 동안):
+    폰은 세션에 CONFIRMED(도움 요청·무응답) 이벤트가 생기면 귀가 세션이 끝날 때까지 매 요청에 이 값을 붙인다.
+    - 위험 여부·키워드와 상관없이 이어 붙인 소리를 RECORD_CHUNK_SEC(기본 30초)마다 그 이벤트에
+      event_<id>_rec_NNN.wav로, 그 사이 창들의 분석 결과·움직임·위치를 event_<id>_rec_NNN.json으로 올린다.
+    - 그 이벤트의 의심 단계(30초)가 아직 열려 있으면 그쪽 녹음이 받고, 의심 단계가 끝난 바로 다음 바이트부터 잇는다
+      (빈틈·겹침 없음, continuesGroup=true). 의심 단계가 이미 끝났으면 마감 뒤 소리 중 메모리에 남은 것(최대 직전 10초)부터.
+    - recording이 빠지거나, 다른 이벤트로 바뀌거나, RECORD_IDLE_SEC(기본 60초) 동안 요청이 없으면(세션 종료)
+      남은 소리를 올리고 녹음 정보(event_<id>_rec.json: 조각 목록, 시작 시각, 끊긴 자리)로 마감한다.
+
+이어 붙일 수 없는 입력(WAV가 아닌 파일 등)이면 받은 창을 3초마다 그대로 올린다(확정 이후 녹음은 분석 결과만).
 
 event_status (응답): off(백엔드·토큰·세션 없음) / none(위험 아님) / created / grouped / failed(생성 실패)
 """
@@ -118,6 +127,7 @@ class StreamStitcher:
         self.prev = b""
         self.last_seq: int | None = None
         self.tail = bytearray()  # 직전 소리 (평소에는 메모리에만)
+        self.total = 0  # 지금까지 이어 붙인 바이트 수 (녹음이 어디까지 올라갔는지 가리킬 때 쓴다)
 
     def feed(self, seq: int | None, pcm: bytes, sr: int) -> tuple[bytes, bool] | None:
         """(새로 붙은 소리, 앞과 끊겼는지). 이미 지난 창(늦게 온 요청)이면 None. 그 소리는 다음 창에 이미 들어 있다."""
@@ -134,10 +144,28 @@ class StreamStitcher:
         new = pcm[m:]
         self.prev, self.last_seq = pcm, seq
         self.tail += new
+        self.total += len(new)
         keep = int(config.EVENT_PREROLL_SEC * sr) * 2
         if len(self.tail) > keep:
             del self.tail[:len(self.tail) - keep]
         return new, gap
+
+
+@dataclass
+class _Recording:
+    """확정 이후 녹음 (recording=1). 의심 단계 녹음과 따로 30초 조각으로 올린다."""
+    event_id: int
+    token: str
+    sr: int | None = None
+    started: bool = False      # 소리를 받기 시작함 (같은 이벤트의 의심 단계가 끝난 뒤)
+    pending: bytearray = field(default_factory=bytearray)  # 아직 안 올린 소리
+    sent: int = 0              # 올린 바이트
+    started_ms: int | None = None
+    continues_group: bool = False
+    chunks: list = field(default_factory=list)
+    gaps: list = field(default_factory=list)      # 끊긴 자리(녹음 시작부터 초)
+    windows: list = field(default_factory=list)   # 다음 조각에 함께 올릴 창별 분석 결과
+    timer: threading.Timer | None = None
 
 
 @dataclass
@@ -153,11 +181,17 @@ class _Session:
     rec_sr: int = 0
     rec_sent: int = 0  # 조각으로 이미 올린 바이트
     rec_start_ms: int | None = None
+    rec_total_end: int = 0  # 의심 단계 녹음이 이어 붙인 소리의 끝 (StreamStitcher.total 기준)
     parts: list = field(default_factory=list)
     gaps: list = field(default_factory=list)  # 끊긴 자리(녹음 시작부터 초)
     last_clip_ms: int | None = None  # 이어 붙이지 못할 때: 마지막으로 올린 창의 captured_at
     last_clip_mono: float = 0.0
     timer: threading.Timer | None = None
+    # 마지막으로 닫은 의심 단계 (확정 이후 녹음이 그 끝에서 이어 붙이도록)
+    closed_event: int | None = None
+    closed_total: int = 0
+    closed_sr: int | None = None
+    recording: _Recording | None = None
     # 업로드는 세션마다 한 줄로 차례대로 보낸다 (조각 번호 순서 유지, 백엔드에 동시 연결이 몰리지 않게)
     uploader: ThreadPoolExecutor = field(default_factory=lambda: ThreadPoolExecutor(1, thread_name_prefix="event-upload"))
 
@@ -171,13 +205,25 @@ class EventReporter:
         with self._lock:
             sessions, self._sessions = list(self._sessions.values()), {}
         for s in sessions:
-            if s.timer:
-                s.timer.cancel()
+            for t in (s.timer, s.recording.timer if s.recording else None):
+                if t:
+                    t.cancel()
             s.uploader.shutdown(wait=False)
 
+    def recording_of(self, session_id: str | None) -> int | None:
+        """그 세션에서 확정 이후 녹음 중인 이벤트 id."""
+        with self._lock:
+            sess = self._sessions.get(session_id) if session_id else None
+        rec = sess.recording if sess else None
+        return rec.event_id if rec else None
+
     def report(self, result: dict, meta: dict, token: str | None, clip: tuple[str, bytes] | None,
-               motion: dict | None = None, location: dict | None = None) -> tuple[int | None, str]:
-        """(event_id, event_status). 스레드풀에서 호출한다. 백엔드는 위험이거나 의심 단계일 때만 부른다."""
+               motion: dict | None = None, location: dict | None = None,
+               recording_event: int | None = None) -> tuple[int | None, str]:
+        """(event_id, event_status). 스레드풀에서 호출한다. 백엔드는 위험이거나 의심 단계이거나 확정 이후 녹음 중일 때만 부른다.
+
+        recording_event: 폰이 recording=1과 함께 보낸 확정 이벤트 id. 있으면 키워드와 상관없이 소리를 그 이벤트에 계속 올린다.
+        """
         session_id = meta["session_id"]
         if not (backend.enabled() and token and session_id):
             return None, "off"
@@ -185,7 +231,7 @@ class EventReporter:
         with self._lock:
             now = time.monotonic()
             for k in [k for k, s in self._sessions.items()
-                      if now - s.seen > SESSION_IDLE_SEC and s.event_id is None]:
+                      if now - s.seen > SESSION_IDLE_SEC and s.event_id is None and s.recording is None]:
                 self._sessions.pop(k).uploader.shutdown(wait=False)  # 오래 요청이 없는 세션의 메모리 소리 정리
             sess = self._sessions.setdefault(session_id, _Session())
             sess.seen = now
@@ -196,6 +242,7 @@ class EventReporter:
             fed = sess.stitch.feed(meta.get("seq"), *decoded) if decoded else None
             if sess.event_id is not None and now - sess.created > config.EVENT_GROUP_SEC:
                 jobs += self._close(sess)  # 의심 단계가 끝남 (타이머보다 요청이 먼저 온 경우)
+            jobs += self._record(sess, session_id, recording_event, token, decoded, fed, meta, result, motion, location)
             if sess.event_id is not None:
                 event_id = sess.event_id
                 status = "grouped" if danger else "none"
@@ -247,6 +294,7 @@ class EventReporter:
             sess.rec = None
             return [self._raw_job(sess, clip, meta, result, motion, location)]
         sess.rec, sess.rec_sr, sess.rec_sent = bytearray(sess.stitch.tail), sess.stitch.sr, 0
+        sess.rec_total_end = sess.stitch.total
         if meta.get("captured_at"):
             sess.rec_start_ms = meta["captured_at"] - round(len(sess.rec) / 2 / sess.rec_sr * 1000)
         else:
@@ -262,6 +310,7 @@ class EventReporter:
         if len(sess.rec) + len(new) > MAX_RECORDING_BYTES:
             return []
         sess.rec += new
+        sess.rec_total_end = sess.stitch.total
         if len(sess.rec) - sess.rec_sent >= (CLIP_SEC - CLIP_SLACK_SEC) * sess.rec_sr * 2:
             return [self._part_job(sess, meta, result, motion, location)]
         return []
@@ -313,8 +362,110 @@ class EventReporter:
             jobs.append((sess.token, sess.event_id, uploads))
             log.info("위험 이벤트 %s 녹음 마감: %.1f초, 조각 %d개, 끊김 %d곳",
                      sess.event_id, info["durationSec"], len(sess.parts), len(sess.gaps))
+            sess.closed_event, sess.closed_total, sess.closed_sr = sess.event_id, sess.rec_total_end, sess.rec_sr
         sess.event_id, sess.timer, sess.rec, sess.token = None, None, None, None
         return jobs
+
+    # ---- 확정 이후 녹음 ----
+
+    def _record(self, sess, session_id, event_id, token, decoded, fed, meta, result, motion, location) -> list:
+        rec, jobs = sess.recording, []
+        if event_id is None:
+            return self._stop_recording(sess, session_id) if rec else []
+        if rec is not None and rec.event_id != event_id:  # 다른 확정 이벤트로 바뀜
+            jobs += self._stop_recording(sess, session_id)
+            rec = None
+        if rec is None:
+            rec = sess.recording = _Recording(event_id, token)
+            log.info("확정 이후 녹음 시작 session=%s event=%s", session_id, event_id)
+        rec.token = token  # 토큰은 한 시간마다 바뀌므로 최신 것을 쓴다
+        self._restart_idle(rec, session_id)
+        if sess.event_id == event_id:  # 같은 이벤트의 의심 단계가 아직 열림: 그쪽 녹음·sensor가 받는다
+            return jobs
+        rec.windows.append(sensor_report(result, meta, motion, location))
+        if decoded is None or fed is None:  # 이어 붙일 수 없는 입력 / 늦게 온 지난 창(소리는 다음 창에 있음)
+            return jobs + self._chunk_if_full(rec)
+        new, gap = fed
+        st = sess.stitch
+        if not rec.started:
+            rec.started, rec.sr = True, st.sr
+            take = len(st.tail)  # 이어 붙일 자리를 모르면 메모리에 남은 소리 전부(최대 직전 EVENT_PREROLL_SEC)부터
+            if sess.closed_event == event_id and sess.closed_sr == st.sr and 0 <= st.total - sess.closed_total <= take:
+                take, rec.continues_group = st.total - sess.closed_total, True  # 의심 단계 녹음 끝 바로 다음부터
+            rec.pending += st.tail[len(st.tail) - take:]
+            if meta.get("captured_at"):
+                rec.started_ms = meta["captured_at"] - round(take / 2 / rec.sr * 1000)
+        else:
+            if st.sr != rec.sr:  # 샘플레이트가 바뀜: 지금까지를 올리고 새로 잇는다
+                jobs += [self._chunk_job(rec)] if rec.pending else []
+                rec.sr, gap = st.sr, True
+            if gap:
+                rec.gaps.append(round((rec.sent + len(rec.pending)) / 2 / rec.sr, 2))
+            rec.pending += new
+        return jobs + self._chunk_if_full(rec)
+
+    def _chunk_if_full(self, rec: _Recording) -> list:
+        if rec.sr and len(rec.pending) >= config.RECORD_CHUNK_SEC * rec.sr * 2:
+            return [self._chunk_job(rec)]
+        return []
+
+    @staticmethod
+    def _chunk_job(rec: _Recording):
+        """아직 안 올린 소리를 다음 조각으로 + 그 사이 창들의 분석 결과."""
+        n = len(rec.chunks) + 1
+        base = f"event_{rec.event_id}_rec_{n:03d}"
+        uploads = []
+        if rec.pending:
+            uploads.append(("audio", f"{base}.wav", pcm16_to_wav(bytes(rec.pending), rec.sr), "audio/wav"))
+            rec.chunks.append(f"{base}.wav")
+            rec.sent += len(rec.pending)
+            rec.pending = bytearray()
+        report = {"eventId": rec.event_id, "chunk": n, "windows": rec.windows}
+        uploads.append(("sensor", f"{base}.json", json.dumps(report, ensure_ascii=False).encode("utf-8"),
+                        "application/json"))
+        rec.windows = []
+        return (rec.token, rec.event_id, uploads)
+
+    def _stop_recording(self, sess, session_id) -> list:
+        rec, sess.recording = sess.recording, None
+        if rec is None:
+            return []
+        if rec.timer:
+            rec.timer.cancel()
+        jobs = [self._chunk_job(rec)] if rec.pending or rec.windows else []
+        info = {
+            "eventId": rec.event_id,
+            "sampleRate": rec.sr,
+            "startedAt": rec.started_ms,
+            "durationSec": round(rec.sent / 2 / rec.sr, 2) if rec.sr else 0.0,
+            "continuesGroup": rec.continues_group,
+            "chunks": rec.chunks,
+            "gapsAtSec": rec.gaps,
+        }
+        jobs.append((rec.token, rec.event_id, [("sensor", f"event_{rec.event_id}_rec.json",
+                                                json.dumps(info, ensure_ascii=False).encode("utf-8"),
+                                                "application/json")]))
+        log.info("확정 이후 녹음 마감 session=%s event=%s: %.1f초, 조각 %d개, 끊김 %d곳",
+                 session_id, rec.event_id, info["durationSec"], len(rec.chunks), len(rec.gaps))
+        return jobs
+
+    def _restart_idle(self, rec: _Recording, session_id: str) -> None:
+        if rec.timer:
+            rec.timer.cancel()
+        rec.timer = threading.Timer(config.RECORD_IDLE_SEC, self.end_recording, args=(session_id, rec.event_id))
+        rec.timer.daemon = True
+        rec.timer.start()
+
+    def end_recording(self, session_id: str, event_id: int) -> None:
+        """RECORD_IDLE_SEC 동안 요청이 없음(귀가 세션 끝): 확정 이후 녹음을 마감한다. 타이머가 부른다."""
+        with self._lock:
+            sess = self._sessions.get(session_id)
+        if sess is None:
+            return
+        with sess.lock:
+            rec = sess.recording
+            jobs = self._stop_recording(sess, session_id) if rec and rec.event_id == event_id else []
+        self._run(sess, jobs)
 
     @staticmethod
     def _clip_due(sess: _Session, captured_at: int | None, now: float) -> bool:
